@@ -991,6 +991,42 @@ fn add_extra_root_certs(
     builder
 }
 
+/// Applies the standard `HTTP_PROXY` / `HTTPS_PROXY` (and lowercase equivalents)
+/// plus `NO_PROXY` environment variables to the outbound LLM client builder.
+/// Reqwest 0.13 does not auto-detect these by default, so the model traffic can
+/// be routed through a local proxy (e.g. ProxyForExe) without changing the
+/// binary. Mirrors the MCP client behavior in `mcp.rs::configure_mcp_proxy`.
+fn apply_env_proxy(mut builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    let env_proxy_url = std::env::var("HTTPS_PROXY")
+        .or_else(|_| std::env::var("https_proxy"))
+        .or_else(|_| std::env::var("HTTP_PROXY"))
+        .or_else(|_| std::env::var("http_proxy"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    if let Some(proxy_url) = env_proxy_url {
+        match reqwest::Proxy::all(&proxy_url) {
+            Ok(proxy) => {
+                let no_proxy = std::env::var("NO_PROXY")
+                    .or_else(|_| std::env::var("no_proxy"))
+                    .ok()
+                    .and_then(|value| reqwest::NoProxy::from_string(&value));
+                let proxy = proxy.no_proxy(no_proxy);
+                builder = builder.proxy(proxy);
+            }
+            Err(err) => {
+                // Do not log the proxy URL itself: HTTPS_PROXY may embed
+                // credentials (common in corporate setups).
+                tracing::warn!(
+                    target: "llm_client",
+                    ?err,
+                    "ignoring malformed HTTP(S)_PROXY env var; LLM client bypasses proxy"
+                );
+            }
+        }
+    }
+    builder
+}
+
 impl DeepSeekClient {
     /// Create a DeepSeek client from CLI configuration.
     pub fn new(config: &Config) -> Result<Self> {
@@ -1364,6 +1400,7 @@ impl DeepSeekClient {
         {
             builder = add_extra_root_certs(builder, &cert_path);
         }
+        builder = apply_env_proxy(builder);
         builder.build().map_err(Into::into)
     }
 
@@ -1608,7 +1645,7 @@ pub async fn verify_provider_api_key(
         false,
     )
     .map_err(|err| format!("failed to build auth headers: {err:#}"))?;
-    let client = crate::tls::reqwest_client_builder()
+    let mut builder = crate::tls::reqwest_client_builder()
         .default_headers(headers)
         .user_agent(concat!(
             "Mozilla/5.0 (compatible; codewhale/",
@@ -1616,7 +1653,9 @@ pub async fn verify_provider_api_key(
             "; +https://github.com/Hmbown/CodeWhale)"
         ))
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(15));
+    builder = apply_env_proxy(builder);
+    let client = builder
         .build()
         .map_err(|err| format!("failed to build HTTP client: {err:#}"))?;
     let url = api_url(base_url, "models");
